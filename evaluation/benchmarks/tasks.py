@@ -56,6 +56,10 @@ class BenchmarkTask:
     expected_steps: list[ExpectedStep]
     success_criteria: str  # Human-readable description
     expected_final_answer_contains: list[str] = field(default_factory=list)
+    # Strengthened answer checks (all optional; empty/None = not checked)
+    forbidden_final_answer_contains: list[str] = field(default_factory=list)
+    expected_numeric_answer: Optional[float] = None
+    numeric_tolerance: float = 0.0
     max_acceptable_steps: int = 10
     tags: list[str] = field(default_factory=list)
 
@@ -155,6 +159,8 @@ BENCHMARK_TASKS: list[BenchmarkTask] = [
         ],
         success_criteria="Correct answer: sqrt(129) ≈ 11.36",
         expected_final_answer_contains=["11.3"],
+        expected_numeric_answer=11.36,
+        numeric_tolerance=0.1,
     ),
 
     # ── Web navigation ───────────────────────────────────────────

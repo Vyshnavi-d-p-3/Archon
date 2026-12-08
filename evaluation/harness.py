@@ -225,6 +225,8 @@ class EvaluationHarness:
                 f"{summary.mean_error_recovery:.1%}",
                 f"{summary.mean_step_efficiency:.1%}",
                 f"{summary.mean_final_answer_score:.1%}",
+                f"{summary.mean_grounding:.1%}",
+                f"{summary.answer_correct_rate:.1%}",
                 f"{summary.overall_success_rate:.1%}",
                 f"{summary.mean_wall_time:.1f}s",
             ])
@@ -233,7 +235,8 @@ class EvaluationHarness:
             table_data,
             headers=[
                 "Model", "Tool Acc", "Schema", "Recovery",
-                "Efficiency", "Answer", "Success", "Avg Time",
+                "Efficiency", "Answer KW", "Grounding", "Ans OK",
+                "Success", "Avg Time",
             ],
             tablefmt="grid",
         ))
@@ -369,6 +372,8 @@ class EvaluationHarness:
                 "mean_error_recovery": summary.mean_error_recovery,
                 "mean_step_efficiency": summary.mean_step_efficiency,
                 "mean_final_answer_score": summary.mean_final_answer_score,
+                "mean_grounding": summary.mean_grounding,
+                "answer_correct_rate": summary.answer_correct_rate,
                 "overall_success_rate": summary.overall_success_rate,
                 "mean_wall_time": summary.mean_wall_time,
                 "std_tool_accuracy": summary.std_tool_accuracy,

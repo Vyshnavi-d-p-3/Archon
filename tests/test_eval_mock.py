@@ -95,10 +95,15 @@ def test_harness_mock_eval_populates_metrics():
     )
     assert "mock-model" in results
     summary = results["mock-model"]
-    # Deterministic oracle drives correct tool selection and schema adherence.
+    # The deterministic oracle drives correct mechanics (tool selection + schema).
+    # It does NOT prove answer quality: the canned answers are not grounded in the
+    # mock tool outputs, so the strengthened grounding metric correctly keeps
+    # overall_success low. That is the honest result for a plumbing harness.
     assert summary.mean_tool_accuracy == 1.0
     assert summary.mean_schema_adherence == 1.0
-    assert summary.overall_success_rate > 0.0
+    # New metric fields are populated and in range.
+    assert 0.0 <= summary.mean_grounding <= 1.0
+    assert 0.0 <= summary.answer_correct_rate <= 1.0
 
     report = harness.generate_report()
     assert "AGENT EVALUATION REPORT" in report

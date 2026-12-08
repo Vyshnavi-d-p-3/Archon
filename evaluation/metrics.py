@@ -16,16 +16,111 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Optional
 
 from agent.state import (
     AgentTrace,
     FailureCategory,
     PlanStep,
-    ReflectionVerdict,
     StepStatus,
 )
 from evaluation.benchmarks.tasks import BenchmarkTask, ExpectedStep
+
+# Thresholds for the strengthened answer metric (documented, explicit).
+COMPLETION_FLOOR = 0.5   # fraction of steps that must complete
+GROUNDING_FLOOR = 0.5    # fraction of the answer's salient tokens found in evidence
+
+_ENTITY_RE = re.compile(r"[A-Z][A-Za-z]{2,}")
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+# ── Answer evaluation ────────────────────────────────────────────────
+
+@dataclass
+class AnswerEvaluation:
+    """Correctness and grounding of the final answer.
+
+    Goes beyond substring matching:
+      - ``keywords_all_present``: every expected keyword appears (not a fraction).
+      - ``forbidden_present``: a keyword that should NOT appear does — a
+        hallucination / wrong-answer signal.
+      - ``numeric_correct``: when the task expects a number, the answer contains
+        one within tolerance (None when the task specifies no number).
+      - ``grounding_score``: fraction of the answer's salient tokens (numbers and
+        capitalised entities) that also appear in the gathered step outputs, so a
+        confidently fabricated answer scores low. 1.0 when there is nothing to
+        ground (no salient tokens) or no evidence to check against.
+    """
+    keyword_fraction: float
+    keywords_all_present: bool
+    forbidden_present: bool
+    numeric_correct: Optional[bool]
+    grounding_score: float
+    grounding_ok: bool
+    correct: bool
+
+
+def _salient_tokens(text: str) -> tuple[set[str], set[str]]:
+    return set(_ENTITY_RE.findall(text)), set(_NUMBER_RE.findall(text))
+
+
+def evaluate_answer(
+    answer: Optional[str],
+    task: BenchmarkTask,
+    evidence: str,
+) -> AnswerEvaluation:
+    """Evaluate ``answer`` against ``task`` expectations and ``evidence`` text."""
+    text = (answer or "").strip()
+    lower = text.lower()
+
+    required = task.expected_final_answer_contains
+    if required:
+        hits = sum(1 for kw in required if kw.lower() in lower)
+        keyword_fraction = hits / len(required)
+        keywords_all_present = hits == len(required)
+    else:
+        keyword_fraction = 1.0
+        keywords_all_present = True
+
+    forbidden = getattr(task, "forbidden_final_answer_contains", []) or []
+    forbidden_present = any(f.lower() in lower for f in forbidden)
+
+    expected_num = getattr(task, "expected_numeric_answer", None)
+    if expected_num is None:
+        numeric_correct: Optional[bool] = None
+    else:
+        tol = getattr(task, "numeric_tolerance", 0.0)
+        numeric_correct = any(
+            abs(float(m) - expected_num) <= tol
+            for m in _NUMBER_RE.findall(text.replace(",", ""))
+        )
+
+    entities, numbers = _salient_tokens(text)
+    salient = entities | numbers
+    if not salient or not evidence.strip():
+        grounding_score, grounding_ok = 1.0, True
+    else:
+        ev_lower = evidence.lower()
+        found = sum(1 for e in entities if e.lower() in ev_lower)
+        found += sum(1 for n in numbers if n in evidence)
+        grounding_score = found / len(salient)
+        grounding_ok = grounding_score >= GROUNDING_FLOOR
+
+    correct = (
+        keywords_all_present
+        and not forbidden_present
+        and (numeric_correct is not False)
+        and grounding_ok
+    )
+    return AnswerEvaluation(
+        keyword_fraction=keyword_fraction,
+        keywords_all_present=keywords_all_present,
+        forbidden_present=forbidden_present,
+        numeric_correct=numeric_correct,
+        grounding_score=grounding_score,
+        grounding_ok=grounding_ok,
+        correct=correct,
+    )
 
 
 # ── Per-step metrics ─────────────────────────────────────────────────
@@ -58,7 +153,12 @@ class TaskMetrics:
     schema_adherence_rate: float = 0.0     # % of steps with valid schema
     error_recovery_rate: float = 0.0       # % of failed steps that recovered
     step_efficiency: float = 0.0           # expected_steps / actual_steps
-    final_answer_score: float = 0.0        # % of expected keywords found
+    final_answer_score: float = 0.0        # % of expected keywords found (kept for compat)
+    # Strengthened answer metrics
+    answer_correct: bool = False           # keywords + no-forbidden + numeric + grounding
+    grounding_score: float = 0.0           # answer salient tokens found in step outputs
+    forbidden_present: bool = False        # a must-not-appear keyword appeared
+    numeric_correct: Optional[bool] = None # numeric answer within tolerance (None if N/A)
     # Execution stats
     total_steps_executed: int = 0
     total_expected_steps: int = 0
@@ -126,16 +226,20 @@ class MetricsScorer:
                 metrics.total_expected_steps / metrics.total_steps_executed,
             )
 
-        # ── 6. Final answer quality ──────────────────────────────
-        if task.expected_final_answer_contains and trace.final_answer:
-            answer_lower = trace.final_answer.lower()
-            matches = sum(
-                1 for kw in task.expected_final_answer_contains
-                if kw.lower() in answer_lower
-            )
-            metrics.final_answer_score = matches / len(
-                task.expected_final_answer_contains
-            )
+        # ── 6. Final answer quality + grounding ──────────────────
+        evidence = self._evidence_text(trace)
+        answer_eval = evaluate_answer(trace.final_answer, task, evidence)
+        metrics.final_answer_score = answer_eval.keyword_fraction
+        metrics.answer_correct = answer_eval.correct
+        metrics.grounding_score = answer_eval.grounding_score
+        metrics.forbidden_present = answer_eval.forbidden_present
+        metrics.numeric_correct = answer_eval.numeric_correct
+
+        # Strengthened success: enough steps completed AND the answer passes
+        # correctness + grounding. When a task states no answer expectations,
+        # this reduces to the completion gate (trace.success), unchanged.
+        completion_ok = trace.success
+        metrics.overall_success = completion_ok and answer_eval.correct
 
         # ── 7. Failure distribution ──────────────────────────────
         failure_counts: Counter[str] = Counter()
@@ -145,6 +249,16 @@ class MetricsScorer:
         metrics.failure_distribution = dict(failure_counts)
 
         return metrics
+
+    @staticmethod
+    def _evidence_text(trace: AgentTrace) -> str:
+        """Concatenated tool output from all steps — the answer's evidence base."""
+        parts = [
+            str(s.tool_result.output)
+            for s in trace.all_steps()
+            if s.tool_result is not None and s.tool_result.output is not None
+        ]
+        return "\n".join(parts)
 
     def _score_steps(
         self,
@@ -254,6 +368,8 @@ class ModelSummary:
     mean_error_recovery: float = 0.0
     mean_step_efficiency: float = 0.0
     mean_final_answer_score: float = 0.0
+    mean_grounding: float = 0.0
+    answer_correct_rate: float = 0.0
     mean_wall_time: float = 0.0
     overall_success_rate: float = 0.0
 
@@ -291,6 +407,8 @@ def aggregate_metrics(
     recovery_rates = [m.error_recovery_rate for m in all_metrics]
     efficiencies = [m.step_efficiency for m in all_metrics]
     answer_scores = [m.final_answer_score for m in all_metrics]
+    grounding = [m.grounding_score for m in all_metrics]
+    answer_correct = [1.0 if m.answer_correct else 0.0 for m in all_metrics]
     wall_times = [m.wall_time_seconds for m in all_metrics]
     successes = [1.0 if m.overall_success else 0.0 for m in all_metrics]
 
@@ -299,6 +417,8 @@ def aggregate_metrics(
     summary.mean_error_recovery = float(np.mean(recovery_rates))
     summary.mean_step_efficiency = float(np.mean(efficiencies))
     summary.mean_final_answer_score = float(np.mean(answer_scores))
+    summary.mean_grounding = float(np.mean(grounding))
+    summary.answer_correct_rate = float(np.mean(answer_correct))
     summary.mean_wall_time = float(np.mean(wall_times))
     summary.overall_success_rate = float(np.mean(successes))
 
