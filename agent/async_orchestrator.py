@@ -480,8 +480,11 @@ def build_agent(
     executor = AsyncExecutor(llm_backend=llm, registry=registry, config=cfg)
     reflector = AsyncReflector(llm_backend=llm, registry=registry, config=cfg)
 
+    from agent.safety import build_safety_interceptors
+
     middleware, tracing, budget_int, telemetry = build_default_middleware(
-        token_budget=budget
+        token_budget=budget,
+        safety_interceptors=build_safety_interceptors(cfg),
     )
 
     agent = AsyncOrchestrator(

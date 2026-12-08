@@ -64,6 +64,14 @@ class ReflectorConfig:
     max_consecutive_failures: int = 3
 
 
+@dataclass(frozen=True)
+class SafetyConfig:
+    """Safety interceptor toggles (PII redaction, prompt-injection defence)."""
+    pii_redaction: bool = True
+    injection_detection: bool = True
+    neutralize_injection: bool = True
+
+
 def _default_eval_models() -> list[str]:
     """Hugging Face model ids used by ``python main.py eval`` (provider ``huggingface``)."""
     return [
@@ -96,6 +104,7 @@ class AgentConfig:
     planner: PlannerConfig = field(default_factory=PlannerConfig)
     executor: ExecutorConfig = field(default_factory=ExecutorConfig)
     reflector: ReflectorConfig = field(default_factory=ReflectorConfig)
+    safety: SafetyConfig = field(default_factory=SafetyConfig)
     evaluation: EvalConfig = field(default_factory=EvalConfig)
     verbose: bool = True
     trace_dir: Optional[str] = "traces"

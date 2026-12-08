@@ -400,15 +400,23 @@ class MiddlewareChain:
 def build_default_middleware(
     token_budget: TokenBudget | None = None,
     trace_id: str | None = None,
+    safety_interceptors: list[Any] | None = None,
 ) -> tuple[MiddlewareChain, TracingInterceptor, TokenBudgetInterceptor, TelemetryInterceptor]:
     """
     Build the standard middleware stack.
     Returns the chain and individual interceptors for result access.
+
+    ``safety_interceptors`` (e.g. PII redaction, injection detection) are placed
+    innermost, so their ``after_step`` runs first on the reverse pass and
+    sanitises tool output before tracing/telemetry record it.
     """
     tracing = TracingInterceptor(trace_id=trace_id)
     budget = TokenBudgetInterceptor(budget=token_budget)
     rate_limit = RateLimitInterceptor()
     telemetry = TelemetryInterceptor()
 
-    chain = MiddlewareChain([tracing, budget, rate_limit, telemetry])
+    interceptors: list[Any] = [tracing, budget, rate_limit, telemetry]
+    interceptors.extend(safety_interceptors or [])
+
+    chain = MiddlewareChain(interceptors)
     return chain, tracing, budget, telemetry
