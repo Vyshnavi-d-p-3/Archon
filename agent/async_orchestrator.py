@@ -404,6 +404,7 @@ def build_agent(
     config: AgentConfig | None = None,
     use_mock_tools: bool = False,
     token_budget: TokenBudget | None = None,
+    llm_backend: Any | None = None,
 ) -> AsyncOrchestrator:
     """
     High-level factory: wire up all components from minimal config.
@@ -411,6 +412,12 @@ def build_agent(
     Usage:
         agent = build_agent(provider="openai", model_name="gpt-4o-mini")
         trace = await agent.run("Find the GDP of Japan and calculate per capita")
+
+    Args:
+        llm_backend: If provided, use this backend directly (satisfying the
+            LLMBackend protocol) and skip provider/mock-LLM wiring. ``use_mock_tools``
+            still controls whether the tool registry is mocked. This is how the
+            evaluation harness injects a deterministic oracle backend.
     """
     from agent.llm_backends import DeterministicFakeBackend, LLMFactory
     from agent.async_executor import AsyncExecutor
@@ -421,8 +428,11 @@ def build_agent(
     cfg = config or AgentConfig.from_env()
     budget = token_budget or TokenBudget()
 
+    # Explicitly injected backend wins (used by the eval harness oracle).
+    if llm_backend is not None:
+        llm = llm_backend
     # For local smoke runs, --mock should be fully no-key: fake LLM + mock tools.
-    if use_mock_tools:
+    elif use_mock_tools:
         llm = DeterministicFakeBackend(
             responses={
                 # Synthesis output

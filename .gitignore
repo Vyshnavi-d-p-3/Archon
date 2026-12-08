@@ -14,3 +14,6 @@ htmlcov/
 traces/rag_store/
 # Local eval harness output (reproducible via main.py eval)
 evaluation/results/
+
+# Generated run traces (the 8 committed sample traces stay tracked)
+traces/trace_*.json

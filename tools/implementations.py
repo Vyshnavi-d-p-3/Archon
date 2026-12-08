@@ -9,8 +9,10 @@ Each tool is a self-contained class with:
 
 from __future__ import annotations
 
+import ast
 import json
 import math
+import operator
 import re
 from typing import Any, Optional
 from urllib.parse import quote_plus
@@ -169,6 +171,71 @@ class WebFetchTool(BaseTool):
 # 3. Calculator
 # ═══════════════════════════════════════════════════════════════════
 
+# Allowed callables and constants for the calculator's AST evaluator.
+_CALC_FUNCTIONS: dict[str, Any] = {
+    "abs": abs, "round": round, "min": min, "max": max,
+    "sqrt": math.sqrt, "log": math.log, "log2": math.log2,
+    "log10": math.log10, "sin": math.sin, "cos": math.cos,
+    "tan": math.tan, "pow": pow, "ceil": math.ceil, "floor": math.floor,
+}
+_CALC_CONSTANTS: dict[str, float] = {"pi": math.pi, "e": math.e}
+
+_BIN_OPS: dict[type[ast.operator], Any] = {
+    ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+    ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod, ast.Pow: operator.pow,
+}
+_UNARY_OPS: dict[type[ast.unaryop], Any] = {
+    ast.UAdd: operator.pos, ast.USub: operator.neg,
+}
+
+
+def _safe_eval_node(node: ast.AST) -> Any:
+    """Recursively evaluate a whitelisted arithmetic AST node.
+
+    Raises ``ValueError`` for any construct outside the allowed grammar, so
+    nothing but numbers, operators, and the listed functions/constants is ever
+    executed. Guards against the ``**`` exponent-blowup DoS as well.
+    """
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+            raise ValueError(f"Only numeric literals are allowed, got {node.value!r}")
+        return node.value
+    if isinstance(node, ast.BinOp):
+        op = _BIN_OPS.get(type(node.op))
+        if op is None:
+            raise ValueError(f"Operator {type(node.op).__name__} is not allowed")
+        left = _safe_eval_node(node.left)
+        right = _safe_eval_node(node.right)
+        if type(node.op) is ast.Pow and (abs(_as_number(right)) > 1000):
+            raise ValueError("Exponent too large")
+        return op(left, right)
+    if isinstance(node, ast.UnaryOp):
+        op = _UNARY_OPS.get(type(node.op))
+        if op is None:
+            raise ValueError(f"Unary operator {type(node.op).__name__} is not allowed")
+        return op(_safe_eval_node(node.operand))
+    if isinstance(node, ast.Name):
+        if node.id in _CALC_CONSTANTS:
+            return _CALC_CONSTANTS[node.id]
+        raise ValueError(f"Unknown name '{node.id}'")
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.func.id not in _CALC_FUNCTIONS:
+            fname = getattr(node.func, "id", type(node.func).__name__)
+            raise ValueError(f"Call to '{fname}' is not allowed")
+        if node.keywords:
+            raise ValueError("Keyword arguments are not allowed")
+        args = [_safe_eval_node(a) for a in node.args]
+        return _CALC_FUNCTIONS[node.func.id](*args)
+    raise ValueError(f"Disallowed expression element: {type(node).__name__}")
+
+
+def _as_number(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("Expected a numeric operand")
+    return float(value)
+
+
 class CalculatorArgs(BaseModel):
     expression: str = Field(
         description="Mathematical expression to evaluate (e.g., '2 + 3 * 4', 'sqrt(144)', 'log(100, 10)')"
@@ -188,36 +255,36 @@ class CalculatorTool(BaseTool):
     )
     args_schema = CalculatorArgs
 
-    # Whitelist of safe names
-    _SAFE_GLOBALS: dict[str, Any] = {
-        "abs": abs, "round": round, "min": min, "max": max,
-        "sqrt": math.sqrt, "log": math.log, "log2": math.log2,
-        "log10": math.log10, "sin": math.sin, "cos": math.cos,
-        "tan": math.tan, "pi": math.pi, "e": math.e,
-        "pow": pow, "ceil": math.ceil, "floor": math.floor,
-        "__builtins__": {},  # Block all builtins
-    }
-
     def execute(self, expression: str) -> float | int:
-        # Sanitize: only allow digits, operators, parens, dots, spaces, function names
+        """Evaluate ``expression`` with a restricted AST walker (no ``eval``).
+
+        Only numeric literals, arithmetic/unary operators, parenthesised
+        grouping, a fixed set of math functions, and the constants ``pi``/``e``
+        are permitted. Any other syntax (names, attribute access, subscripts,
+        comprehensions, lambdas, calls to anything unlisted) is rejected before
+        any evaluation happens, so a crafted string cannot reach the
+        interpreter or escape the sandbox.
+        """
         sanitized = expression.strip()
-        allowed_pattern = re.compile(
-            r"^[0-9+\-*/().,%\s]+"
-            r"|sqrt|log|log2|log10|sin|cos|tan|pi|abs|round|min|max|pow|ceil|floor|e"
-        )
-        # Basic injection guard
-        forbidden = {"import", "exec", "eval", "open", "__", "os", "sys"}
-        tokens = set(re.findall(r"[a-zA-Z_]+", sanitized))
-        if tokens & forbidden:
-            raise ValueError(f"Forbidden tokens in expression: {tokens & forbidden}")
+        if not sanitized:
+            raise ValueError("Empty expression")
+        try:
+            tree = ast.parse(sanitized, mode="eval")
+        except SyntaxError as exc:
+            raise ValueError(f"Cannot parse '{expression}': {exc}") from exc
 
         try:
-            result = eval(sanitized, self._SAFE_GLOBALS, {})
-            if isinstance(result, (int, float)):
-                return result
-            raise ValueError(f"Expression did not return a number: {type(result)}")
-        except Exception as exc:
+            result = _safe_eval_node(tree.body)
+        except ValueError:
+            raise
+        except Exception as exc:  # ZeroDivisionError, math domain errors, etc.
             raise ValueError(f"Cannot evaluate '{expression}': {exc}") from exc
+
+        if isinstance(result, bool) or not isinstance(result, (int, float)):
+            raise ValueError(
+                f"Expression did not return a number: {type(result).__name__}"
+            )
+        return result
 
 
 # ═══════════════════════════════════════════════════════════════════

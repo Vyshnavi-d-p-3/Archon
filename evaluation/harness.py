@@ -14,6 +14,7 @@ This is the main entry point for the evaluation pipeline:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,9 +23,10 @@ from typing import Any
 import structlog
 from tabulate import tabulate
 
-from agent.orchestrator import AgentOrchestrator
+from agent.async_orchestrator import build_agent
+from agent.middleware import TokenBudget
 from agent.state import AgentTrace
-from config.settings import AgentConfig, LLMConfig, LLMProvider
+from config.settings import AgentConfig
 from evaluation.benchmarks import load_benchmark_tasks
 from evaluation.benchmarks.tasks import BenchmarkTask
 from evaluation.metrics import (
@@ -33,6 +35,7 @@ from evaluation.metrics import (
     TaskMetrics,
     aggregate_metrics,
 )
+from evaluation.mock_backend import OracleBackend
 from evaluation.reproducibility import (
     RunManifest,
     env_eval_seed,
@@ -40,46 +43,8 @@ from evaluation.reproducibility import (
     set_global_seeds,
     write_run_manifest,
 )
-from tools.implementations import build_default_registry
 
 logger = structlog.get_logger(__name__)
-
-
-# ── LLM Factory ──────────────────────────────────────────────────────
-
-def _build_llm(llm_config: LLMConfig) -> Any:
-    """
-    Construct a LangChain LLM from config.
-    Supports OpenAI, HuggingFace, and Ollama backends.
-    """
-    if llm_config.provider == LLMProvider.OPENAI:
-        from langchain_openai import ChatOpenAI
-        return ChatOpenAI(
-            model=llm_config.model_name,
-            temperature=llm_config.temperature,
-            max_tokens=llm_config.max_tokens,
-            api_key=llm_config.resolve_api_key(),
-            timeout=llm_config.timeout,
-        )
-
-    elif llm_config.provider == LLMProvider.HUGGINGFACE:
-        from langchain_huggingface import HuggingFaceEndpoint
-        return HuggingFaceEndpoint(
-            repo_id=llm_config.model_name,
-            temperature=llm_config.temperature,
-            max_new_tokens=llm_config.max_tokens,
-            huggingfacehub_api_token=llm_config.resolve_api_key(),
-        )
-
-    elif llm_config.provider == LLMProvider.OLLAMA:
-        from langchain_community.llms import Ollama
-        return Ollama(
-            model=llm_config.model_name,
-            temperature=llm_config.temperature,
-            base_url=llm_config.base_url or "http://localhost:11434",
-        )
-
-    raise ValueError(f"Unsupported LLM provider: {llm_config.provider}")
 
 
 # ── Evaluation Runner ────────────────────────────────────────────────
@@ -136,25 +101,19 @@ class EvaluationHarness:
         started_utc = datetime.now(UTC)
         self._last_run_manifest = None
 
-        registry = build_default_registry(use_mock=use_mock_tools)
-
         logger.info(
             "evaluation_started",
             num_models=len(models),
             num_tasks=len(tasks),
             num_trials=num_trials,
+            mock=use_mock_tools,
         )
 
         for model_spec in models:
             model_name = model_spec["model"]
             provider = model_spec.get("provider", "openai")
+            api_key = model_spec.get("api_key")
             logger.info("evaluating_model", model=model_name)
-
-            llm_config = LLMConfig(
-                provider=LLMProvider(provider),
-                model_name=model_name,
-                temperature=0.0,  # Deterministic for eval
-            )
 
             all_task_metrics: list[TaskMetrics] = []
 
@@ -168,14 +127,23 @@ class EvaluationHarness:
                     )
 
                     try:
-                        llm = _build_llm(llm_config)
-                        agent = AgentOrchestrator(
-                            llm=llm,
-                            registry=registry,
+                        # Each trial gets a fresh agent (and a fresh token
+                        # budget) so trials never share mutable state. In mock
+                        # mode a deterministic oracle backend replays the task;
+                        # otherwise the real provider adapter is used (OpenAI /
+                        # HuggingFace / Ollama — no langchain in this path).
+                        backend = OracleBackend(task) if use_mock_tools else None
+                        agent = build_agent(
+                            provider=provider,
+                            model_name=model_name,
+                            api_key=api_key,
                             config=self._config,
+                            use_mock_tools=use_mock_tools,
+                            token_budget=TokenBudget(),
+                            llm_backend=backend,
                         )
 
-                        trace = agent.run(task.description)
+                        trace = asyncio.run(agent.run(task.description))
                         metrics = self._scorer.score(trace, task)
                         all_task_metrics.append(metrics)
 
