@@ -4,8 +4,9 @@ Async Reflector — two-phase step analysis (heuristic + LLM).
 Phase 1 (heuristic): Fast checks that never need an LLM call.
 Phase 2 (LLM): Nuanced analysis for ambiguous cases.
 
-The heuristic phase catches ~60% of cases in practice,
-saving LLM calls and latency on the hot path.
+The heuristic phase resolves the clear-cut outcomes (hallucinated tool,
+schema violation, obvious success, exhausted retries, timeout) without an
+LLM call; only genuinely ambiguous steps fall through to the LLM.
 """
 
 from __future__ import annotations
