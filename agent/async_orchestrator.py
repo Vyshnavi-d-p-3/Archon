@@ -79,6 +79,7 @@ from agent.state import (
     Plan,
     PlanStep,
     ReflectionVerdict,
+    StepReflection,
     StepStatus,
     WorkingMemory,
 )
@@ -116,12 +117,14 @@ class AsyncOrchestrator:
         config: AgentConfig,
         middleware: MiddlewareChain | None = None,
         token_budget: TokenBudget | None = None,
+        checkpoint_store: Any | None = None,
     ):
         self._llm = llm_backend
         self._planner = planner
         self._executor = executor
         self._reflector = reflector
         self._config = config
+        self._checkpoint_store = checkpoint_store
 
         # Build default middleware if not injected
         if middleware is not None:
@@ -137,34 +140,58 @@ class AsyncOrchestrator:
                 self._telemetry,
             ) = build_default_middleware(token_budget=token_budget)
 
-    async def run(self, task: str) -> AgentTrace:
+    async def run(self, task: str, *, resume: bool = False) -> AgentTrace:
         """
         Execute a task end-to-end.
 
         Returns a complete AgentTrace regardless of success or failure.
         The trace is the primary artifact — it feeds evaluation, debugging,
         and the failure-mode taxonomy.
-        """
-        trace = AgentTrace(
-            task_description=task,
-            model_name=getattr(self._llm, "model_id", str(type(self._llm).__name__)),
-        )
-        memory = WorkingMemory()
-        start_time = time.perf_counter()
 
-        logger.info("agent.run.start", task=task[:120])
+        When ``resume`` is True and a checkpoint store with a saved checkpoint
+        is attached, the run is restored (trace + working memory) and the active
+        plan continues from the first non-terminal step instead of replanning
+        from scratch.
+        """
+        resumed = False
+        if resume and self._checkpoint_store is not None:
+            loaded = self._checkpoint_store.load()
+            if loaded is not None:
+                trace, memory = loaded
+                resumed = True
+                logger.info("agent.run.resume", task=task[:120])
+
+        if not resumed:
+            trace = AgentTrace(
+                task_description=task,
+                model_name=getattr(self._llm, "model_id", str(type(self._llm).__name__)),
+            )
+            memory = WorkingMemory()
+
+        start_time = time.perf_counter()
+        logger.info("agent.run.start", task=task[:120], resumed=resumed)
 
         try:
-            # Phase 1: Plan
-            plan = await self._planner.create_plan(task, memory)
-            trace.plans.append(plan)
+            if resumed:
+                # Continue the plan that was in progress; its completed steps
+                # are skipped (their outputs are already in memory).
+                if trace.plans:
+                    await self._execute_plan(trace.plans[-1], trace, memory, task)
+            else:
+                # Phase 1: Plan
+                plan = await self._planner.create_plan(task, memory)
+                trace.plans.append(plan)
 
-            # Phase 2: Execute with reflect/retry/replan loop
-            await self._execute_plan(plan, trace, memory, task)
+                # Phase 2: Execute with reflect/retry/replan loop
+                await self._execute_plan(plan, trace, memory, task)
 
             # Phase 3: Synthesize
             trace.final_answer = await self._synthesize(task, trace, memory)
             trace.success = self._assess_success(trace)
+
+            # The run reached its end; the checkpoint is no longer needed.
+            if self._checkpoint_store is not None:
+                self._checkpoint_store.clear()
 
         except BudgetExceededError as exc:
             logger.warning("agent.budget_exceeded", **exc.context())
@@ -227,109 +254,233 @@ class AsyncOrchestrator:
         original_task: str,
         depth: int = 0,
     ) -> None:
-        """Execute all steps in a plan with middleware + reflect loop."""
+        """Dispatch to the sequential or DAG-parallel executor.
+
+        Parallel execution is opt-in via ``config.executor.parallel_tool_calls``
+        and only ever runs steps that have no dependency on each other; the
+        reflect/retry/replan semantics are identical to the sequential path.
+        """
         if depth > 3:
             logger.error("agent.max_replan_depth")
             return
+        if self._config.executor.parallel_tool_calls:
+            await self._execute_plan_parallel(plan, trace, memory, original_task, depth)
+        else:
+            await self._execute_plan_sequential(plan, trace, memory, original_task, depth)
 
+    async def _run_step(
+        self,
+        step: PlanStep,
+        memory: WorkingMemory,
+    ) -> StepReflection:
+        """Run one step through middleware + execute/reflect/retry.
+
+        Returns the final :class:`StepReflection`. Terminal control verdicts
+        (REPLAN, ABORT) and the step's ``status`` are left for the caller to
+        act on, so this is reusable by both the sequential and parallel paths.
+        """
+        processed = await self._middleware.run_before(step, memory)
+        if processed is None:
+            step.status = StepStatus.SKIPPED
+            logger.info("step.skipped.middleware", step_id=step.step_id)
+            return StepReflection(
+                verdict=ReflectionVerdict.SKIP,
+                reasoning="Short-circuited by middleware.",
+                confidence=1.0,
+            )
+
+        correction_hint = ""
+        while True:
+            await self._executor.execute_step(step, memory, correction_hint)
+
+            reflection = await self._reflector.reflect(step, memory)
+            step.reflection = reflection
+            reflection = await self._middleware.run_after(step, reflection, memory)
+            step.reflection = reflection
+
+            verdict = reflection.verdict
+            if verdict == ReflectionVerdict.CONTINUE:
+                return reflection
+            if verdict == ReflectionVerdict.SKIP:
+                step.status = StepStatus.SKIPPED
+                return reflection
+            if verdict == ReflectionVerdict.RETRY:
+                step.retries += 1
+                step.status = StepStatus.RETRYING
+                correction_hint = reflection.suggested_correction or ""
+                if step.retries >= self._config.executor.max_retries_per_step:
+                    logger.warning("step.max_retries", step_id=step.step_id, retries=step.retries)
+                    step.status = StepStatus.FAILED
+                    return reflection
+                logger.info("step.retry", step_id=step.step_id, attempt=step.retries + 1)
+                continue
+            if verdict == ReflectionVerdict.REPLAN:
+                if not self._config.planner.allow_replanning:
+                    step.status = StepStatus.FAILED
+                return reflection
+            if verdict == ReflectionVerdict.ABORT:
+                step.status = StepStatus.FAILED
+                logger.error("step.abort", step_id=step.step_id, reason=reflection.reasoning)
+                return reflection
+            # Unknown verdict: treat as continue to avoid a hang.
+            return reflection
+
+    async def _replan_from(
+        self,
+        plan: Plan,
+        trace: AgentTrace,
+        memory: WorkingMemory,
+        original_task: str,
+        failure_info: str,
+        depth: int,
+    ) -> None:
+        """Build a replacement plan from completed work and execute it."""
+        logger.info("agent.replan", plan_id=plan.plan_id)
+        completed = [s for s in plan.steps if s.status == StepStatus.COMPLETED]
+        new_plan = await self._planner.replan(
+            task=original_task,
+            completed_steps=completed,
+            failure_info=failure_info,
+            memory=memory,
+        )
+        new_plan.parent_plan_id = plan.plan_id
+        trace.plans.append(new_plan)
+        await self._execute_plan(new_plan, trace, memory, original_task, depth + 1)
+
+    async def _execute_plan_sequential(
+        self,
+        plan: Plan,
+        trace: AgentTrace,
+        memory: WorkingMemory,
+        original_task: str,
+        depth: int,
+    ) -> None:
+        """Execute steps one at a time, in plan order."""
         consecutive_failures = 0
+        threshold = self._config.reflector.max_consecutive_failures
 
-        for step_idx, step in enumerate(plan.steps):
-            # ── Dependency check ─────────────────────────────────
+        for step in plan.steps:
+            # Already-terminal steps (e.g. completed before a resume) are skipped.
+            if step.status in (StepStatus.COMPLETED, StepStatus.FAILED, StepStatus.SKIPPED):
+                continue
             if not self._deps_met(step, plan):
                 step.status = StepStatus.SKIPPED
                 logger.info("step.skipped.deps", step_id=step.step_id)
                 continue
 
-            # ── Middleware: before_step ───────────────────────────
-            processed = await self._middleware.run_before(step, memory)
-            if processed is None:
-                step.status = StepStatus.SKIPPED
-                logger.info("step.skipped.middleware", step_id=step.step_id)
-                continue
+            reflection = await self._run_step(step, memory)
+            self._maybe_checkpoint(trace, memory)
 
-            # ── Execute → Reflect → Retry loop ──────────────────
-            correction_hint = ""
-            while True:
-                # Execute
-                await self._executor.execute_step(step, memory, correction_hint)
+            if (
+                reflection.verdict == ReflectionVerdict.REPLAN
+                and self._config.planner.allow_replanning
+            ):
+                await self._replan_from(
+                    plan, trace, memory, original_task, reflection.reasoning, depth
+                )
+                return
+            if reflection.verdict == ReflectionVerdict.ABORT:
+                return
 
-                # Reflect
-                reflection = await self._reflector.reflect(step, memory)
-                step.reflection = reflection
-
-                # Middleware: after_step (can modify verdict)
-                reflection = await self._middleware.run_after(step, reflection, memory)
-                step.reflection = reflection
-
-                # ── Act on verdict ───────────────────────────────
-                match reflection.verdict:
-                    case ReflectionVerdict.CONTINUE:
-                        consecutive_failures = 0
-                        break
-
-                    case ReflectionVerdict.SKIP:
-                        step.status = StepStatus.SKIPPED
-                        consecutive_failures = 0
-                        break
-
-                    case ReflectionVerdict.RETRY:
-                        step.retries += 1
-                        step.status = StepStatus.RETRYING
-                        correction_hint = reflection.suggested_correction or ""
-                        consecutive_failures += 1
-
-                        if step.retries >= self._config.executor.max_retries_per_step:
-                            logger.warning(
-                                "step.max_retries",
-                                step_id=step.step_id,
-                                retries=step.retries,
-                            )
-                            step.status = StepStatus.FAILED
-                            break
-
-                        logger.info(
-                            "step.retry",
-                            step_id=step.step_id,
-                            attempt=step.retries + 1,
-                        )
-
-                    case ReflectionVerdict.REPLAN:
-                        if not self._config.planner.allow_replanning:
-                            step.status = StepStatus.FAILED
-                            break
-
-                        logger.info("agent.replan", step_id=step.step_id)
-                        completed = [
-                            s for s in plan.steps[:step_idx]
-                            if s.status == StepStatus.COMPLETED
-                        ]
-                        new_plan = await self._planner.replan(
-                            task=original_task,
-                            completed_steps=completed,
-                            failure_info=reflection.reasoning,
-                            memory=memory,
-                        )
-                        new_plan.parent_plan_id = plan.plan_id
-                        trace.plans.append(new_plan)
-                        await self._execute_plan(
-                            new_plan, trace, memory, original_task, depth + 1
-                        )
-                        return
-
-                    case ReflectionVerdict.ABORT:
-                        step.status = StepStatus.FAILED
-                        logger.error(
-                            "step.abort",
-                            step_id=step.step_id,
-                            reason=reflection.reasoning,
-                        )
-                        return
-
-            # ── Circuit breaker ──────────────────────────────────
-            threshold = self._config.reflector.max_consecutive_failures
+            if step.status == StepStatus.FAILED:
+                consecutive_failures += 1
+            else:
+                consecutive_failures = 0
             if consecutive_failures >= threshold:
                 raise CircuitBreakerOpenError(consecutive_failures, threshold)
+
+    async def _execute_plan_parallel(
+        self,
+        plan: Plan,
+        trace: AgentTrace,
+        memory: WorkingMemory,
+        original_task: str,
+        depth: int,
+    ) -> None:
+        """Execute independent steps concurrently, layer by layer.
+
+        Steps are grouped into dependency layers by ``depends_on``; every step
+        in a layer is independent of the others and runs under one
+        ``asyncio.gather``. A layer is fully awaited before the next starts, so
+        REPLAN/ABORT and the circuit breaker are handled on stable state rather
+        than by cancelling in-flight work. All coroutines share one event loop
+        (no threads), so interceptor and memory mutations interleave only at
+        await points.
+        """
+        consecutive_failures = 0
+        threshold = self._config.reflector.max_consecutive_failures
+
+        for layer in self._topo_layers(plan):
+            runnable: list[PlanStep] = []
+            for step in layer:
+                if step.status in (StepStatus.COMPLETED, StepStatus.FAILED, StepStatus.SKIPPED):
+                    continue
+                if not self._deps_met(step, plan):
+                    step.status = StepStatus.SKIPPED
+                    logger.info("step.skipped.deps", step_id=step.step_id)
+                    continue
+                runnable.append(step)
+
+            if not runnable:
+                continue
+
+            logger.info("layer.start", size=len(runnable), ids=[s.step_id for s in runnable])
+            reflections = await asyncio.gather(
+                *(self._run_step(step, memory) for step in runnable)
+            )
+
+            replan_reason: str | None = None
+            for step, reflection in zip(runnable, reflections, strict=True):
+                if step.status == StepStatus.FAILED:
+                    consecutive_failures += 1
+                else:
+                    consecutive_failures = 0
+                if consecutive_failures >= threshold:
+                    raise CircuitBreakerOpenError(consecutive_failures, threshold)
+                if reflection.verdict == ReflectionVerdict.ABORT:
+                    return
+                if (
+                    reflection.verdict == ReflectionVerdict.REPLAN
+                    and self._config.planner.allow_replanning
+                    and replan_reason is None
+                ):
+                    replan_reason = reflection.reasoning
+
+            self._maybe_checkpoint(trace, memory)
+
+            if replan_reason is not None:
+                await self._replan_from(
+                    plan, trace, memory, original_task, replan_reason, depth
+                )
+                return
+
+    def _topo_layers(self, plan: Plan) -> list[list[PlanStep]]:
+        """Group steps into dependency layers (Kahn-style).
+
+        Each returned layer contains only steps whose dependencies all appear in
+        earlier layers. Unknown dependency ids are ignored; a dependency cycle
+        (no step becomes schedulable) is broken by emitting the remaining steps
+        as a final layer so the run cannot deadlock.
+        """
+        known_ids = {s.step_id for s in plan.steps}
+        remaining = list(plan.steps)
+        scheduled: set[str] = set()
+        layers: list[list[PlanStep]] = []
+
+        while remaining:
+            layer = [
+                s for s in remaining
+                if all(d in scheduled or d not in known_ids for d in s.depends_on)
+            ]
+            if not layer:  # cycle / unsatisfiable: emit the rest together
+                layer = list(remaining)
+            layers.append(layer)
+            for s in layer:
+                scheduled.add(s.step_id)
+            layer_ids = {s.step_id for s in layer}
+            remaining = [s for s in remaining if s.step_id not in layer_ids]
+
+        return layers
 
     def _deps_met(self, step: PlanStep, plan: Plan) -> bool:
         if not step.depends_on:
@@ -384,6 +535,15 @@ class AsyncOrchestrator:
             return False
         return completed / total >= 0.5
 
+    def _maybe_checkpoint(self, trace: AgentTrace, memory: WorkingMemory) -> None:
+        """Persist the run so it can be resumed after a crash or halt."""
+        if self._checkpoint_store is None:
+            return
+        try:
+            self._checkpoint_store.save(trace, memory)
+        except Exception as exc:  # checkpointing must never break a run
+            logger.warning("checkpoint.save_failed", error=str(exc))
+
     def _save_trace(self, trace: AgentTrace) -> None:
         trace_dir = Path(self._config.trace_dir)  # type: ignore
         trace_dir.mkdir(parents=True, exist_ok=True)
@@ -404,6 +564,8 @@ def build_agent(
     config: AgentConfig | None = None,
     use_mock_tools: bool = False,
     token_budget: TokenBudget | None = None,
+    llm_backend: Any | None = None,
+    registry: Any | None = None,
 ) -> AsyncOrchestrator:
     """
     High-level factory: wire up all components from minimal config.
@@ -411,6 +573,12 @@ def build_agent(
     Usage:
         agent = build_agent(provider="openai", model_name="gpt-4o-mini")
         trace = await agent.run("Find the GDP of Japan and calculate per capita")
+
+    Args:
+        llm_backend: If provided, use this backend directly (satisfying the
+            LLMBackend protocol) and skip provider/mock-LLM wiring. ``use_mock_tools``
+            still controls whether the tool registry is mocked. This is how the
+            evaluation harness injects a deterministic oracle backend.
     """
     from agent.llm_backends import DeterministicFakeBackend, LLMFactory
     from agent.async_executor import AsyncExecutor
@@ -421,8 +589,11 @@ def build_agent(
     cfg = config or AgentConfig.from_env()
     budget = token_budget or TokenBudget()
 
+    # Explicitly injected backend wins (used by the eval harness oracle).
+    if llm_backend is not None:
+        llm = llm_backend
     # For local smoke runs, --mock should be fully no-key: fake LLM + mock tools.
-    if use_mock_tools:
+    elif use_mock_tools:
         llm = DeterministicFakeBackend(
             responses={
                 # Synthesis output
@@ -464,15 +635,25 @@ def build_agent(
             token_budget=budget,
         )
 
-    registry = build_default_registry(use_mock=use_mock_tools)
+    if registry is None:
+        registry = build_default_registry(use_mock=use_mock_tools)
 
     planner = AsyncPlanner(llm_backend=llm, registry=registry, config=cfg)
     executor = AsyncExecutor(llm_backend=llm, registry=registry, config=cfg)
     reflector = AsyncReflector(llm_backend=llm, registry=registry, config=cfg)
 
+    from agent.safety import build_safety_interceptors
+
     middleware, tracing, budget_int, telemetry = build_default_middleware(
-        token_budget=budget
+        token_budget=budget,
+        safety_interceptors=build_safety_interceptors(cfg),
     )
+
+    checkpoint_store = None
+    if cfg.checkpoint_dir:
+        from agent.checkpoint import CheckpointStore
+
+        checkpoint_store = CheckpointStore(Path(cfg.checkpoint_dir) / "checkpoint.json")
 
     agent = AsyncOrchestrator(
         llm_backend=llm,
@@ -482,6 +663,7 @@ def build_agent(
         config=cfg,
         middleware=middleware,
         token_budget=budget,
+        checkpoint_store=checkpoint_store,
     )
     # Expose interceptors for result access
     agent._tracing = tracing

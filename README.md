@@ -45,7 +45,7 @@ An autonomous agent built in Python with a **planner–executor–reflector** ar
 
 **Typed Exception Hierarchy** — Every exception carries structured context and maps to a failure category. `RetryableError` vs `FatalAgentError` is encoded in the type, not guessed by callers. `except RetryableError` catches all retryable subtypes in one branch.
 
-**Composable Middleware** — Cross-cutting concerns (tracing, token budgets, rate limiting, telemetry) are interceptors in a chain, not code mixed into the orchestrator. Adding PII redaction or audit logging means writing one class, not modifying core logic. Onion execution model (before: L→R, after: R→L).
+**Composable Middleware** — Cross-cutting concerns (tracing, token budgets, rate limiting, telemetry, and the safety interceptors below) are interceptors in a chain, not code mixed into the orchestrator. Adding audit logging means writing one class, not modifying core logic. Onion execution model (before: L→R, after: R→L).
 
 **Token Budget Tracking** — Cost control baked into the middleware layer. Tracks input/output tokens, computes running cost, and short-circuits execution when budget is exhausted.
 
@@ -54,6 +54,13 @@ An autonomous agent built in Python with a **planner–executor–reflector** ar
 **Statistically Rigorous Evaluation** — Bootstrap confidence intervals (non-parametric, assumption-free), Cohen's d effect size, Cliff's delta (ordinal, robust to non-normality), Mann-Whitney U test. LLM scores are NOT normally distributed — parametric tests would be wrong.
 
 **Async Throughout** — All I/O-bound methods are `async`. Sync wrappers only exist in LLM adapters for wrapping third-party sync SDKs via `run_in_executor`.
+
+## Runtime Capabilities
+
+- **DAG-parallel execution** — Set `ExecutorConfig.parallel_tool_calls = True` to run steps with no mutual `depends_on` concurrently. Steps are grouped into dependency layers; each layer runs under one `asyncio.gather`, and a layer is fully awaited before REPLAN/ABORT and the circuit breaker are evaluated (no in-flight cancellation). Dependency cycles are broken, not deadlocked; a step whose dependency failed is skipped. Sequential is the default and has identical reflect/retry/replan semantics.
+- **Safety interceptors** — `SafetyConfig` (on by default) adds PII/secret redaction and prompt-injection detection as middleware. Tool output is sanitised in `after_step` before it reaches working memory or the next prompt, and the run is tagged with the `PII_OR_SECRETS_RISK` / `PROMPT_INJECTION` failure categories. Pattern-based and conservative — a first line of defence, not a guarantee.
+- **Checkpoint / resume** — Set `AgentConfig.checkpoint_dir` to persist the full trace + working memory after every step (atomic write). `agent.run(task, resume=True)` restores the run and continues the active plan from the first non-terminal step; completed steps are not re-run, so prior tool work and LLM spend are preserved. The checkpoint is cleared once the run completes.
+- **Answer grounding metric** — Evaluation scores the final answer on required/forbidden keywords, numeric tolerance, and a grounding score (how much of the answer traces back to actual step outputs), so a confidently fabricated answer is not counted as correct. See [Evaluation Metrics](#evaluation-metrics).
 
 ## Quick Start
 
@@ -155,7 +162,7 @@ archon/
 │   ├── statistics.py         # Bootstrap CI, Cohen's d, Mann-Whitney U
 │   ├── reproducibility.py  # Run manifests, eval seed, trace schema version
 │   └── harness.py            # Multi-model evaluation runner
-├── tests/                    # See pytest (180+); repro + dashboard + RAG + stats
+├── tests/                    # pytest suite; repro + dashboard + RAG + stats + safety + parallel + checkpoint
 ├── config/
 │   ├── settings.py           # Centralized config with env-var support
 │   └── version.py            # package_version(), TRACE_SCHEMA_VERSION
@@ -171,7 +178,7 @@ archon/
 
 ## Test coverage
 
-Run `pytest tests/ -q` — the suite is **180+** tests (registry, state, metrics, config, async agent, statistics, RAG, dashboard, reproducibility). Prefer **deterministic fakes** over mocks; integration tests with live APIs are opt-in.
+Run `pytest tests/ -q` — the suite covers the registry, state, metrics, config, async agent, statistics, RAG, dashboard, reproducibility, safety interceptors, DAG-parallel execution, checkpoint/resume, and answer grounding. Prefer **deterministic fakes** over mocks; integration tests with live APIs are opt-in. (`make lint` / `make typecheck` have some pre-existing style debt across the tree and are not gated in CI yet; `pytest` is.)
 
 ## CI/CD
 
@@ -229,7 +236,10 @@ Free-tier note: `/tmp/traces` is ephemeral; trace files reset on restarts/redepl
 | Schema adherence | % tool calls with valid JSON arguments |
 | Error recovery rate | % failed steps that recovered via retry/replan |
 | Step efficiency | Ratio of expected steps to actual |
-| Final answer score | % expected keywords in answer |
+| Final answer score | % expected keywords in answer (kept for compatibility) |
+| Answer correct | All required keywords present, no forbidden keyword, numeric within tolerance, and grounded |
+| Grounding | Fraction of the answer's salient tokens (numbers, entities) found in actual step outputs |
+| Overall success | Completion gate AND answer-correct (reduces to completion when a task sets no answer expectations) |
 
 ## Statistical Methods
 

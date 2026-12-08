@@ -110,13 +110,53 @@ class TestCalculatorTool:
         result = self.calc.execute(expression="sqrt(144) + 10 * 2")
         assert result == 32.0
 
-    def test_injection_prevention(self):
-        with pytest.raises(ValueError, match="Forbidden"):
-            self.calc.execute(expression="__import__('os').system('ls')")
+    def test_extended_math(self):
+        assert self.calc.execute(expression="2 ** 10") == 1024
+        assert self.calc.execute(expression="17 // 5") == 3
+        assert self.calc.execute(expression="100 % 7") == 2
+        assert self.calc.execute(expression="-5 + 3") == -2
+        assert self.calc.execute(expression="log(100, 10)") == 2.0
+        assert self.calc.execute(expression="min(4, 2, 9)") == 2
+        assert round(self.calc.execute(expression="round(3.14159, 2)"), 2) == 3.14
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "__import__('os').system('ls')",
+            "(1).__class__.__bases__[0].__subclasses__()",
+            "open('/etc/passwd')",
+            "eval('1+1')",
+            "exec('x=1')",
+            "os.system('ls')",
+            "[c for c in range(3)]",
+            "(lambda: 1)()",
+            "min([1, 2])",            # subscriptable/list literal not allowed
+            "x + 1",                   # unknown name
+            "1 .__class__",            # attribute access
+            "2 ** 999999",             # exponent-blowup guard
+        ],
+    )
+    def test_injection_and_escape_attempts_raise(self, payload):
+        # Every unsafe or non-numeric construct must be rejected before
+        # anything executes — the AST evaluator never calls eval().
+        with pytest.raises(ValueError):
+            self.calc.execute(expression=payload)
+
+    def test_no_eval_in_source(self):
+        # Guard against a regression that reintroduces eval()/exec().
+        import inspect
+
+        from tools import implementations
+
+        src = inspect.getsource(implementations.CalculatorTool)
+        assert "eval(" not in src and "exec(" not in src
 
     def test_division_by_zero(self):
         with pytest.raises(ValueError):
             self.calc.execute(expression="1/0")
+        # And via the structured path it is a clean failed result.
+        result = self.calc.validate_and_run({"expression": "1/0"})
+        assert not result.success
 
     def test_validate_and_run(self):
         result = self.calc.validate_and_run({"expression": "2 + 2"})
