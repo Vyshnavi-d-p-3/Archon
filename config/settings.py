@@ -108,6 +108,7 @@ class AgentConfig:
     evaluation: EvalConfig = field(default_factory=EvalConfig)
     verbose: bool = True
     trace_dir: Optional[str] = "traces"
+    checkpoint_dir: Optional[str] = None
 
     @classmethod
     def from_env(cls) -> "AgentConfig":

@@ -117,12 +117,14 @@ class AsyncOrchestrator:
         config: AgentConfig,
         middleware: MiddlewareChain | None = None,
         token_budget: TokenBudget | None = None,
+        checkpoint_store: Any | None = None,
     ):
         self._llm = llm_backend
         self._planner = planner
         self._executor = executor
         self._reflector = reflector
         self._config = config
+        self._checkpoint_store = checkpoint_store
 
         # Build default middleware if not injected
         if middleware is not None:
@@ -138,34 +140,58 @@ class AsyncOrchestrator:
                 self._telemetry,
             ) = build_default_middleware(token_budget=token_budget)
 
-    async def run(self, task: str) -> AgentTrace:
+    async def run(self, task: str, *, resume: bool = False) -> AgentTrace:
         """
         Execute a task end-to-end.
 
         Returns a complete AgentTrace regardless of success or failure.
         The trace is the primary artifact — it feeds evaluation, debugging,
         and the failure-mode taxonomy.
-        """
-        trace = AgentTrace(
-            task_description=task,
-            model_name=getattr(self._llm, "model_id", str(type(self._llm).__name__)),
-        )
-        memory = WorkingMemory()
-        start_time = time.perf_counter()
 
-        logger.info("agent.run.start", task=task[:120])
+        When ``resume`` is True and a checkpoint store with a saved checkpoint
+        is attached, the run is restored (trace + working memory) and the active
+        plan continues from the first non-terminal step instead of replanning
+        from scratch.
+        """
+        resumed = False
+        if resume and self._checkpoint_store is not None:
+            loaded = self._checkpoint_store.load()
+            if loaded is not None:
+                trace, memory = loaded
+                resumed = True
+                logger.info("agent.run.resume", task=task[:120])
+
+        if not resumed:
+            trace = AgentTrace(
+                task_description=task,
+                model_name=getattr(self._llm, "model_id", str(type(self._llm).__name__)),
+            )
+            memory = WorkingMemory()
+
+        start_time = time.perf_counter()
+        logger.info("agent.run.start", task=task[:120], resumed=resumed)
 
         try:
-            # Phase 1: Plan
-            plan = await self._planner.create_plan(task, memory)
-            trace.plans.append(plan)
+            if resumed:
+                # Continue the plan that was in progress; its completed steps
+                # are skipped (their outputs are already in memory).
+                if trace.plans:
+                    await self._execute_plan(trace.plans[-1], trace, memory, task)
+            else:
+                # Phase 1: Plan
+                plan = await self._planner.create_plan(task, memory)
+                trace.plans.append(plan)
 
-            # Phase 2: Execute with reflect/retry/replan loop
-            await self._execute_plan(plan, trace, memory, task)
+                # Phase 2: Execute with reflect/retry/replan loop
+                await self._execute_plan(plan, trace, memory, task)
 
             # Phase 3: Synthesize
             trace.final_answer = await self._synthesize(task, trace, memory)
             trace.success = self._assess_success(trace)
+
+            # The run reached its end; the checkpoint is no longer needed.
+            if self._checkpoint_store is not None:
+                self._checkpoint_store.clear()
 
         except BudgetExceededError as exc:
             logger.warning("agent.budget_exceeded", **exc.context())
@@ -334,12 +360,16 @@ class AsyncOrchestrator:
         threshold = self._config.reflector.max_consecutive_failures
 
         for step in plan.steps:
+            # Already-terminal steps (e.g. completed before a resume) are skipped.
+            if step.status in (StepStatus.COMPLETED, StepStatus.FAILED, StepStatus.SKIPPED):
+                continue
             if not self._deps_met(step, plan):
                 step.status = StepStatus.SKIPPED
                 logger.info("step.skipped.deps", step_id=step.step_id)
                 continue
 
             reflection = await self._run_step(step, memory)
+            self._maybe_checkpoint(trace, memory)
 
             if (
                 reflection.verdict == ReflectionVerdict.REPLAN
@@ -415,6 +445,8 @@ class AsyncOrchestrator:
                     and replan_reason is None
                 ):
                     replan_reason = reflection.reasoning
+
+            self._maybe_checkpoint(trace, memory)
 
             if replan_reason is not None:
                 await self._replan_from(
@@ -502,6 +534,15 @@ class AsyncOrchestrator:
         if total == 0:
             return False
         return completed / total >= 0.5
+
+    def _maybe_checkpoint(self, trace: AgentTrace, memory: WorkingMemory) -> None:
+        """Persist the run so it can be resumed after a crash or halt."""
+        if self._checkpoint_store is None:
+            return
+        try:
+            self._checkpoint_store.save(trace, memory)
+        except Exception as exc:  # checkpointing must never break a run
+            logger.warning("checkpoint.save_failed", error=str(exc))
 
     def _save_trace(self, trace: AgentTrace) -> None:
         trace_dir = Path(self._config.trace_dir)  # type: ignore
@@ -608,6 +649,12 @@ def build_agent(
         safety_interceptors=build_safety_interceptors(cfg),
     )
 
+    checkpoint_store = None
+    if cfg.checkpoint_dir:
+        from agent.checkpoint import CheckpointStore
+
+        checkpoint_store = CheckpointStore(Path(cfg.checkpoint_dir) / "checkpoint.json")
+
     agent = AsyncOrchestrator(
         llm_backend=llm,
         planner=planner,
@@ -616,6 +663,7 @@ def build_agent(
         config=cfg,
         middleware=middleware,
         token_budget=budget,
+        checkpoint_store=checkpoint_store,
     )
     # Expose interceptors for result access
     agent._tracing = tracing
